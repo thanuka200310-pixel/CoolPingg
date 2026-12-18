@@ -32,5 +32,16 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Lightweight network keep-alive pinger with no wakelock" />
         </service>
+
+        <service
+            android:name=".CoolPingTileService"
+            android:icon="@android:drawable/ic_lock_idle_charging"
+            android:label="CoolPing"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
