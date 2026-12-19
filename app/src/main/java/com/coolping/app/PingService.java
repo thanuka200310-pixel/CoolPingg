@@ -7,16 +7,19 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
+import android.net.TrafficStats;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Date;
@@ -43,12 +46,14 @@ public class PingService extends Service {
     private static final Deque<String> LOG_BUFFER = new ArrayDeque<>();
 
     private ScheduledExecutorService scheduler;
-    private String host = "hutch.lk";
+    private String host = "www.hutch.lk";
+    private String targetUrl = "https://www.hutch.lk/";
     private String label = "Hutch";
-    private long intervalMs = 30_000L;
+    private long intervalMs = 15_000L;
     private boolean ultraCool = true;
     private boolean lastOk = true;
     private int consecutiveFails = 0;
+    private long lastRxBytes = 0L;
 
     public static synchronized String getLogsText() {
         StringBuilder sb = new StringBuilder();
@@ -76,14 +81,19 @@ public class PingService extends Service {
             return START_NOT_STICKY;
         }
 
-        host = cleanHost(intent.getStringExtra(EXTRA_HOST));
+        String rawHost = intent.getStringExtra(EXTRA_HOST);
+        host = cleanHost(rawHost);
+        targetUrl = buildTargetUrl(rawHost, host);
         label = intent.getStringExtra(EXTRA_LABEL);
         if (label == null) label = host;
-        intervalMs = Math.max(10_000L, intent.getLongExtra(EXTRA_INTERVAL_MS, 30_000L));
+
+        long requested = intent.getLongExtra(EXTRA_INTERVAL_MS, 20_000L);
+        // Default Relax mode uses ~15-20s like Z Pinger (never overly slow)
+        intervalMs = Math.max(5_000L, Math.min(requested, 20_000L));
         ultraCool = intent.getBooleanExtra(EXTRA_ULTRA_COOL, true);
 
         createNotificationChannel();
-        startForeground(NOTIF_ID, buildNotification("Active • " + label + " (Cool Mode)"));
+        startForeground(NOTIF_ID, buildNotification("Active • " + label + " (HTTP Cool)"));
         startPinging();
         return START_STICKY;
     }
@@ -93,10 +103,10 @@ public class PingService extends Service {
         isRunning = true;
         consecutiveFails = 0;
         lastOk = true;
+        lastRxBytes = TrafficStats.getTotalRxBytes();
 
-        // Single lightweight thread, NO CPU wakelock acquired
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduleNext(500L);
+        scheduleNext(300L);
     }
 
     private void scheduleNext(long delayMs) {
@@ -107,38 +117,81 @@ public class PingService extends Service {
     private void runOnePing() {
         if (!isRunning) return;
 
-        // In Ultra-Cool mode, slow down when screen is off to save battery and prevent heating
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         boolean screenOn = pm == null || pm.isInteractive();
 
+        long nowRx = TrafficStats.getTotalRxBytes();
+        long deltaBytes = (nowRx >= 0 && lastRxBytes >= 0) ? (nowRx - lastRxBytes) : 0L;
+        lastRxBytes = nowRx;
+        // Consider downloading if > 100 KB received since last ping
+        boolean activeDownload = deltaBytes > 100_000L;
+
         if (!isNetworkAvailable()) {
             logAndNotify(false, -1, "No network");
-            scheduleNext(screenOn ? intervalMs : Math.max(intervalMs, 60_000L));
+            scheduleNext(screenOn ? intervalMs : 30_000L);
             return;
         }
 
-        long latency = tcpPing(host, 443, 3000);
+        // 1. Real lightweight HTTP/HTTPS ping (same effect as Z Pinger, ~1 byte body)
+        long latency = httpPing(targetUrl, 4000);
         if (latency < 0) {
-            // Fallback to port 53 for DNS targets or port 80
-            latency = tcpPing(host, host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") ? 53 : 80, 2500);
+            // 2. Fallback to TCP handshake (DNS servers like 1.1.1.1 / 8.8.8.8)
+            int port = host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") ? 53 : 443;
+            latency = tcpPing(host, port, 3000);
         }
 
         if (latency >= 0) {
             consecutiveFails = 0;
-            logAndNotify(true, latency, "Ping OK");
+            String tag = activeDownload ? "Boost OK" : "Ping OK";
+            logAndNotify(true, latency, tag);
         } else {
             consecutiveFails++;
             logAndNotify(false, -1, "Timeout");
         }
 
         long nextDelay = intervalMs;
-        if (ultraCool && !screenOn) {
-            nextDelay = Math.max(intervalMs * 2, 60_000L);
+        if (activeDownload) {
+            // Keep 4G tower in max throughput scheduling during 1DM+ / YouTube
+            nextDelay = Math.min(intervalMs, 10_000L);
+        } else if (ultraCool && !screenOn) {
+            // Only relax when screen is off AND no download is running
+            nextDelay = Math.max(intervalMs, 30_000L);
         } else if (consecutiveFails >= 3) {
-            // Exponential backoff when offline to stop draining battery
-            nextDelay = Math.min(intervalMs * 2, 90_000L);
+            nextDelay = Math.min(intervalMs * 2, 45_000L);
         }
         scheduleNext(nextDelay);
+    }
+
+    private long httpPing(String urlString, int timeoutMs) {
+        HttpURLConnection conn = null;
+        long start = System.currentTimeMillis();
+        try {
+            URL url = new URL(urlString);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) CoolPing/1.1");
+            conn.setRequestProperty("Range", "bytes=0-0");
+            conn.setRequestProperty("Connection", "close");
+
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+            if (is != null) {
+                is.read(); // read at most 1 byte
+                is.close();
+            }
+            if (code >= 100 && code < 500) {
+                return System.currentTimeMillis() - start;
+            }
+            return -1;
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private long tcpPing(String targetHost, int port, int timeoutMs) {
@@ -164,7 +217,6 @@ public class PingService extends Service {
                          : (time + "  " + status + "   --");
         appendLog(line);
 
-        // Update notification ONLY when connection state changes (prevents heating!)
         if (ok != lastOk) {
             lastOk = ok;
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -177,6 +229,13 @@ public class PingService extends Service {
         Intent b = new Intent(ACTION_LOG);
         b.setPackage(getPackageName());
         sendBroadcast(b);
+    }
+
+    private String buildTargetUrl(String raw, String cleanedHost) {
+        if (raw != null && (raw.startsWith("http://") || raw.startsWith("https://"))) {
+            return raw.trim();
+        }
+        return "https://" + cleanedHost + "/";
     }
 
     private String cleanHost(String raw) {
