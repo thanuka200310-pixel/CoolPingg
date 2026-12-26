@@ -33,18 +33,18 @@ public class TargetPresets {
     };
 
     public static final String[] INTERVAL_LABELS = new String[]{
-            "Relax Mode (Smart ~30s, Coolest)",
-            "Every 15s",
-            "Every 30s",
-            "Every 1 min",
-            "Every 2 min"
+            "MAX (3s) - Recommended",
+            "Turbo (2s) - Gaming, more battery",
+            "Balanced (5s)",
+            "Cool (8s)",
+            "Saver (15s)"
     };
 
     public static final long[] INTERVAL_MS = new long[]{
-            30_000L,
-            15_000L,
-            30_000L,
-            60_000L,
-            120_000L
+            3_000L,
+            2_000L,
+            5_000L,
+            8_000L,
+            15_000L
     };
 }
