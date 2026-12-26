@@ -45,6 +45,7 @@ public class PingService extends Service {
     private volatile int beatFails = 0;
     private int dnsIndex = 0;
     private long lastRx = 0;
+    private long meterRx = 0, meterAt = 0;
     private volatile boolean busy = false;
     private boolean lastOk = true;
 
@@ -82,7 +83,7 @@ public class PingService extends Service {
         ultraCool = intent.getBooleanExtra(EXTRA_ULTRA_COOL, false);
 
         createChannel();
-        startForeground(NOTIF_ID, notification("Turbo • " + label));
+        startForeground(NOTIF_ID, notification("Extreme • " + label));
         startPinging();
         return START_STICKY;
     }
@@ -107,6 +108,8 @@ public class PingService extends Service {
         lastOk = true;
         beatFails = 0;
         lastRx = TrafficStats.getTotalRxBytes();
+        meterRx = lastRx;
+        meterAt = System.nanoTime();
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CoolPing::MaxLock");
@@ -130,19 +133,19 @@ public class PingService extends Service {
         } catch (Exception ignored) {}
     }
 
-    // Fast lane: tiny UDP packet every second keeps the 4G radio awake
+    // Fast lane: tiny UDP packet every 0.5s keeps the 4G radio awake
     private void beat() {
-        long delay = 1000;
+        long delay = 500;
         try {
             wakeLock.acquire(30 * 60 * 1000L); // renews the timeout
             long rx = TrafficStats.getTotalRxBytes();
-            busy = rx - lastRx > 30000;
+            busy = rx - lastRx > 15000;
             lastRx = rx;
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (!online()) {
                 beatMs = -1;
                 delay = 4000;
-            } else if (!busy) { // downloads already keep the radio awake
+            } else { // never pause, even while downloading
                 beatMs = udpPing(DNS[dnsIndex]);
                 if (beatMs < 0) {
                     beatFails++;
@@ -161,6 +164,13 @@ public class PingService extends Service {
     private void web() {
         long delay = intervalMs;
         try {
+            long rx = TrafficStats.getTotalRxBytes();
+            long now = System.nanoTime();
+            // bytes * 8000 / nanoseconds = Mbps
+            String speed = String.format(Locale.US, "%.1f Mbps",
+                    Math.max(0, rx - meterRx) * 8000.0 / Math.max(1, now - meterAt));
+            meterRx = rx;
+            meterAt = now;
             String time = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
             boolean ok = false;
             if (!online()) {
@@ -169,12 +179,12 @@ public class PingService extends Service {
                 long ms = httpPing();
                 if (ms < 0) ms = tcpPing();
                 ok = ms >= 0 || beatMs >= 0;
-                addLog(time + (busy ? "  Busy" : "  Beat " + show(beatMs)) + "  |  Web " + show(ms));
+                addLog(time + "  " + speed + " | Beat " + show(beatMs) + " | Web " + show(ms));
             }
             if (ok != lastOk) {
                 lastOk = ok;
                 ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(
-                        NOTIF_ID, notification((ok ? "Turbo • " : "Reconnecting • ") + label));
+                        NOTIF_ID, notification((ok ? "Extreme • " : "Reconnecting • ") + label));
             }
             sendBroadcast(new Intent(ACTION_LOG).setPackage(getPackageName()));
         } catch (Exception ignored) {}
