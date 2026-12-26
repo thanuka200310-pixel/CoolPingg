@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -60,6 +61,7 @@ public class PingService extends Service {
     private boolean lastOk = true;
     private long lastRxBytes = 0L;
     private int pingCount = 0;
+    private int failCount = 0;
 
     public static synchronized String getLogsText() {
         StringBuilder sb = new StringBuilder();
@@ -78,7 +80,7 @@ public class PingService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_NOT_STICKY;
+        if (intent == null) intent = intentFromPrefs();
 
         if (ACTION_STOP.equals(intent.getAction())) {
             stopPinging();
@@ -93,7 +95,7 @@ public class PingService extends Service {
         if (label == null) label = host;
 
         long requested = intent.getLongExtra(EXTRA_INTERVAL_MS, 5_000L);
-        baseIntervalMs = Math.max(3_000L, Math.min(requested, 10_000L));
+        baseIntervalMs = Math.max(2_000L, Math.min(requested, 15_000L));
         ultraCool = intent.getBooleanExtra(EXTRA_ULTRA_COOL, false);
 
         createNotificationChannel();
@@ -102,11 +104,27 @@ public class PingService extends Service {
         return START_STICKY;
     }
 
+    private Intent intentFromPrefs() {
+        SharedPreferences prefs = getSharedPreferences("coolping_prefs", MODE_PRIVATE);
+        int t = prefs.getInt("target_idx", 5);
+        int i = prefs.getInt("interval_idx", 0);
+        if (t < 0 || t >= TargetPresets.HOSTS.length) t = 5;
+        if (i < 0 || i >= TargetPresets.INTERVAL_MS.length) i = 0;
+        String h = TargetPresets.HOSTS[t];
+        if (h.startsWith("custom_")) h = prefs.getString(h, "");
+        return new Intent(ACTION_START)
+                .putExtra(EXTRA_HOST, h)
+                .putExtra(EXTRA_LABEL, TargetPresets.NAMES[t])
+                .putExtra(EXTRA_INTERVAL_MS, TargetPresets.INTERVAL_MS[i])
+                .putExtra(EXTRA_ULTRA_COOL, prefs.getBoolean("ultra_cool", true));
+    }
+
     private void startPinging() {
         stopPinging();
         isRunning = true;
         pingCount = 0;
         lastOk = true;
+        failCount = 0;
         lastRxBytes = TrafficStats.getTotalRxBytes();
 
         acquireWakeLock();
@@ -148,7 +166,16 @@ public class PingService extends Service {
 
     private void scheduleNext(long delayMs) {
         if (!isRunning || scheduler == null || scheduler.isShutdown()) return;
-        scheduler.schedule(this::runDualPing, delayMs, TimeUnit.MILLISECONDS);
+        scheduler.schedule(this::safeDualPing, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    // An unexpected error must not silently end the ping loop
+    private void safeDualPing() {
+        try {
+            runDualPing();
+        } catch (Exception e) {
+            scheduleNext(baseIntervalMs);
+        }
     }
 
     private void runDualPing() {
@@ -197,11 +224,18 @@ public class PingService extends Service {
             burstNeeded = true;
         }
 
+        failCount = (latency >= 0) ? 0 : failCount + 1;
+
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        boolean screenOff = pm != null && !pm.isInteractive();
+
         long nextDelay;
-        if (burstNeeded) {
-            nextDelay = 1_500L; // Instant double-check burst to wake stalled route
-        } else if (heavyTraffic) {
-            nextDelay = 3_500L; // Maximum throughput keep-alive during downloads/streaming
+        if (burstNeeded && failCount <= 3) {
+            nextDelay = 1_500L; // Quick re-check to wake a stalled route
+        } else if (failCount > 3) {
+            nextDelay = 8_000L; // Signal is really down: back off to avoid heating
+        } else if (ultraCool && screenOff && !heavyTraffic) {
+            nextDelay = Math.max(baseIntervalMs, 8_000L);
         } else {
             nextDelay = baseIntervalMs;
         }
@@ -231,35 +265,25 @@ public class PingService extends Service {
     }
 
     private long httpKeepAlivePing(String urlString, int timeoutMs) {
-        HttpURLConnection conn = null;
         long start = System.currentTimeMillis();
+        HttpURLConnection conn = null;
         try {
-            URL url = new URL(urlString);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
+            conn = (HttpURLConnection) new URL(urlString).openConnection();
+            conn.setRequestMethod("HEAD");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            conn.setInstanceFollowRedirects(true);
             conn.setUseCaches(false);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) Chrome/124.0");
-            conn.setRequestProperty("Connection", "keep-alive");
-            conn.setRequestProperty("Range", "bytes=0-2048");
 
             int code = conn.getResponseCode();
+            long ms = System.currentTimeMillis() - start;
+            // Close the stream but do NOT disconnect(), so the socket is reused next time
             InputStream is = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
-            if (is != null) {
-                byte[] buf = new byte[2048];
-                is.read(buf);
-                is.close();
-            }
-            if (code >= 100 && code < 500) {
-                return System.currentTimeMillis() - start;
-            }
-            return -1;
+            if (is != null) is.close();
+            return (code < 500) ? ms : -1;
         } catch (Exception e) {
-            return -1;
-        } finally {
             if (conn != null) conn.disconnect();
+            return -1;
         }
     }
 
@@ -314,6 +338,9 @@ public class PingService extends Service {
     private String buildTargetUrl(String raw, String cleanedHost) {
         if (raw != null && (raw.startsWith("http://") || raw.startsWith("https://"))) {
             return raw.trim();
+        }
+        if (cleanedHost.equals("www.google.com") || cleanedHost.equals("www.youtube.com")) {
+            return "https://" + cleanedHost + "/generate_204";
         }
         return "https://" + cleanedHost + "/";
     }
