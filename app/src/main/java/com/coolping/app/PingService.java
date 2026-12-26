@@ -8,7 +8,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
+import android.net.NetworkRequest;
 import android.net.TrafficStats;
 import android.os.Build;
 import android.os.IBinder;
@@ -16,6 +19,8 @@ import android.os.PowerManager;
 
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.text.SimpleDateFormat;
@@ -45,13 +50,16 @@ public class PingService extends Service {
 
     private ScheduledExecutorService scheduler;
     private PowerManager.WakeLock wakeLock;
-    private String host = "www.hutch.lk";
-    private String targetUrl = "https://www.hutch.lk/";
-    private String label = "Hutch";
-    private long intervalMs = 5_000L;
-    private boolean ultraCool = true;
+    private ConnectivityManager.NetworkCallback networkCallback;
+
+    private String host = "www.google.com";
+    private String targetUrl = "https://www.google.com/";
+    private String label = "Google";
+    private long baseIntervalMs = 5_000L;
+    private boolean ultraCool = false;
     private boolean lastOk = true;
     private long lastRxBytes = 0L;
+    private int pingCount = 0;
 
     public static synchronized String getLogsText() {
         StringBuilder sb = new StringBuilder();
@@ -72,8 +80,7 @@ public class PingService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) return START_NOT_STICKY;
 
-        String action = intent.getAction();
-        if (ACTION_STOP.equals(action)) {
+        if (ACTION_STOP.equals(intent.getAction())) {
             stopPinging();
             stopSelf();
             return START_NOT_STICKY;
@@ -85,12 +92,12 @@ public class PingService extends Service {
         label = intent.getStringExtra(EXTRA_LABEL);
         if (label == null) label = host;
 
-        long requested = intent.getLongExtra(EXTRA_INTERVAL_MS, 15_000L);
-        intervalMs = Math.max(5_000L, Math.min(requested, 15_000L));
-        ultraCool = intent.getBooleanExtra(EXTRA_ULTRA_COOL, true);
+        long requested = intent.getLongExtra(EXTRA_INTERVAL_MS, 5_000L);
+        baseIntervalMs = Math.max(3_000L, Math.min(requested, 10_000L));
+        ultraCool = intent.getBooleanExtra(EXTRA_ULTRA_COOL, false);
 
         createNotificationChannel();
-        startForeground(NOTIF_ID, buildNotification("Turbo Active • " + label));
+        startForeground(NOTIF_ID, buildNotification("MAX Power • " + label));
         startPinging();
         return START_STICKY;
     }
@@ -98,71 +105,119 @@ public class PingService extends Service {
     private void startPinging() {
         stopPinging();
         isRunning = true;
+        pingCount = 0;
+        lastOk = true;
         lastRxBytes = TrafficStats.getTotalRxBytes();
 
-        scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduleNext(200L);
+        acquireWakeLock();
+        registerNetworkWatcher();
+
+        // 2-thread pool for parallel HTTP + DNS/ICMP dual-channel keep-alive
+        scheduler = Executors.newScheduledThreadPool(2);
+        scheduleNext(100L);
+    }
+
+    private void registerNetworkWatcher() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (isRunning && scheduler != null && !scheduler.isShutdown()) {
+                        scheduler.execute(() -> httpKeepAlivePing(targetUrl, 2500));
+                    }
+                }
+            };
+            cm.registerNetworkCallback(req, networkCallback);
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterNetworkWatcher() {
+        try {
+            if (networkCallback != null) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+                networkCallback = null;
+            }
+        } catch (Exception ignored) {}
     }
 
     private void scheduleNext(long delayMs) {
         if (!isRunning || scheduler == null || scheduler.isShutdown()) return;
-        scheduler.schedule(this::runOnePing, delayMs, TimeUnit.MILLISECONDS);
+        scheduler.schedule(this::runDualPing, delayMs, TimeUnit.MILLISECONDS);
     }
 
-    private void runOnePing() {
+    private void runDualPing() {
         if (!isRunning) return;
+        pingCount++;
 
-        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        boolean screenOn = pm == null || pm.isInteractive();
+        // Keep wakelock alive safely
+        acquireWakeLock();
 
         long nowRx = TrafficStats.getTotalRxBytes();
         long deltaBytes = (nowRx >= 0 && lastRxBytes >= 0) ? (nowRx - lastRxBytes) : 0L;
         lastRxBytes = nowRx;
-        boolean activeDownload = deltaBytes > 50_000L;
-
-        if (activeDownload) {
-            acquireWakeLock(pm);
-        } else {
-            releaseWakeLock();
-        }
+        boolean heavyTraffic = deltaBytes > 30_000L;
 
         if (!isNetworkAvailable()) {
             logAndNotify(false, -1, "No network");
-            scheduleNext(15_000L);
+            scheduleNext(5_000L);
             return;
         }
 
-        long latency = httpKeepAlivePing(targetUrl, 3500);
-        if (latency < 0) {
-            latency = icmpPing(host, 3);
+        // Channel 2 (parallel): fast DNS/ICMP beacon to 1.1.1.1 or 8.8.8.8
+        final String dnsTarget = (pingCount % 2 == 0) ? "1.1.1.1" : "8.8.8.8";
+        if (scheduler != null && !scheduler.isShutdown()) {
+            scheduler.execute(() -> {
+                long tcp = tcpPing(dnsTarget, 53, 1800);
+                if (tcp < 0) icmpPing(dnsTarget, 2);
+            });
         }
 
+        // Channel 1 (primary): real HTTP Keep-Alive to selected target
+        long latency = httpKeepAlivePing(targetUrl, 3000);
+        if (latency < 0) {
+            latency = icmpPing(host, 2);
+        }
+        if (latency < 0) {
+            latency = tcpPing(host, 443, 2000);
+        }
+
+        boolean burstNeeded = false;
         if (latency >= 0) {
-            logAndNotify(true, latency, activeDownload ? "Turbo OK" : "Ping OK");
+            String tag = heavyTraffic ? "MAX OK" : "Ping OK";
+            logAndNotify(true, latency, tag);
+            if (latency > 1200) burstNeeded = true;
         } else {
-            logAndNotify(false, -1, "Timeout");
+            logAndNotify(false, -1, "Retry");
+            burstNeeded = true;
         }
 
         long nextDelay;
-        if (activeDownload) {
-            nextDelay = 5_000L;
-        } else if (ultraCool && !screenOn) {
-            nextDelay = 20_000L;
+        if (burstNeeded) {
+            nextDelay = 1_500L; // Instant double-check burst to wake stalled route
+        } else if (heavyTraffic) {
+            nextDelay = 3_500L; // Maximum throughput keep-alive during downloads/streaming
         } else {
-            nextDelay = intervalMs;
+            nextDelay = baseIntervalMs;
         }
         scheduleNext(nextDelay);
     }
 
-    private void acquireWakeLock(PowerManager pm) {
-        if (pm == null) return;
+    private void acquireWakeLock() {
         try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
             if (wakeLock == null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CoolPing::TurboLock");
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CoolPing::MaxLock");
                 wakeLock.setReferenceCounted(false);
             }
             if (!wakeLock.isHeld()) {
-                wakeLock.acquire(10 * 60 * 1000L);
+                wakeLock.acquire(30 * 60 * 1000L);
             }
         } catch (Exception ignored) {}
     }
@@ -186,14 +241,14 @@ public class PingService extends Service {
             conn.setReadTimeout(timeoutMs);
             conn.setInstanceFollowRedirects(true);
             conn.setUseCaches(false);
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) Chrome/120.0");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) Chrome/124.0");
             conn.setRequestProperty("Connection", "keep-alive");
-            conn.setRequestProperty("Range", "bytes=0-1024");
+            conn.setRequestProperty("Range", "bytes=0-2048");
 
             int code = conn.getResponseCode();
             InputStream is = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
             if (is != null) {
-                byte[] buf = new byte[1024];
+                byte[] buf = new byte[2048];
                 is.read(buf);
                 is.close();
             }
@@ -208,16 +263,22 @@ public class PingService extends Service {
         }
     }
 
+    private long tcpPing(String targetHost, int port, int timeoutMs) {
+        long start = System.currentTimeMillis();
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(targetHost, port), timeoutMs);
+            return System.currentTimeMillis() - start;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     private long icmpPing(String targetHost, int timeoutSec) {
         long start = System.currentTimeMillis();
         try {
             Process p = Runtime.getRuntime().exec(
                     new String[]{"/system/bin/ping", "-c", "1", "-W", String.valueOf(timeoutSec), targetHost});
-            int code = p.waitFor();
-            if (code == 0) {
-                return System.currentTimeMillis() - start;
-            }
-            return -1;
+            return (p.waitFor() == 0) ? (System.currentTimeMillis() - start) : -1;
         } catch (Exception e) {
             return -1;
         }
@@ -240,7 +301,7 @@ public class PingService extends Service {
             lastOk = ok;
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
-                String msg = ok ? ("Back online • " + label) : ("Connection drop • " + label);
+                String msg = ok ? ("MAX Online • " + label) : ("Reconnecting • " + label);
                 nm.notify(NOTIF_ID, buildNotification(msg));
             }
         }
@@ -272,6 +333,7 @@ public class PingService extends Service {
 
     private void stopPinging() {
         isRunning = false;
+        unregisterNetworkWatcher();
         releaseWakeLock();
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -304,7 +366,7 @@ public class PingService extends Service {
                 : new Notification.Builder(this);
 
         return builder
-                .setContentTitle("CoolPing")
+                .setContentTitle("CoolPing MAX")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setContentIntent(pi)
